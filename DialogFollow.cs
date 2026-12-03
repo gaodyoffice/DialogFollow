@@ -46,10 +46,12 @@ static class DialogFollow
     static System.Windows.Forms.Timer ticker;   // 资源管理器在同一窗口内导航时没有前台事件，用轻量定时器补上
 
     [STAThread]
-    static void Main()
+    static void Main(string[] args)
     {
         logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "dialogfollow.log");
-        Log("启动；等资源管理器与对话框事件。");
+        bool noAutostart = args != null && Array.Exists(args, a => string.Equals(a, "--no-autostart", StringComparison.OrdinalIgnoreCase));
+        EnsureAutostart(noAutostart);
+        Log("启动；等资源管理器与对话框事件。" + (noAutostart ? "（本次不碰开机自启）" : ""));
         cb = new WinEventDelegate(OnForeground);
         IntPtr hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
             IntPtr.Zero, cb, 0, 0, WINEVENT_OUTOFCONTEXT);
@@ -87,6 +89,40 @@ static class DialogFollow
             TryJump(hwnd, cls);
         }
         catch (Exception e) { Log("前台事件异常: " + e.GetType().Name + " " + e.Message); }
+    }
+
+    // 首次运行即写入开机自启；--no-autostart 可跳过（已有条目不动，只更新路径）
+    static void EnsureAutostart(bool disable)
+    {
+        const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        const string ValueName = "DialogFollow";
+        try
+        {
+            string exe = System.Reflection.Assembly.GetExecutingAssembly().Location;
+            string want = "\"" + exe + "\"";
+            using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKey, true))
+            {
+                if (key == null) { Log("自启：无法打开 HKCU Run 键"); return; }
+
+                if (disable)
+                {
+                    if (key.GetValue(ValueName) != null)
+                    {
+                        key.DeleteValue(ValueName, false);
+                        Log("自启：已按 --no-autostart 移除");
+                    }
+                    return;
+                }
+
+                string cur = key.GetValue(ValueName) as string;
+                if (cur != want)
+                {
+                    key.SetValue(ValueName, want, Microsoft.Win32.RegistryValueKind.String);
+                    Log("自启：已写入 HKCU Run → " + want);
+                }
+            }
+        }
+        catch (Exception e) { Log("自启：设置失败 " + e.Message); }
     }
 
     // 资源管理器在同一个窗口里换目录时不会触发前台事件，这里每 600ms 补一次
