@@ -27,6 +27,7 @@ static class DialogFollow
     [DllImport("user32.dll")] static extern bool UnhookWinEvent(IntPtr h);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
@@ -157,16 +158,28 @@ static class DialogFollow
 
         if (edit == null)
         {
-            if (isQt) { Log("窗口 " + hwnd.ToString("X") + " UIA 无控件（" + cls + "），盲写"); BlindPaste(hwnd); return; }
+            if (isQt)
+            {
+                string why2;
+                if (LooksLikeQtFileDialog(root, hwnd, out why2)) { Log("窗口 " + hwnd.ToString("X") + " UIA 无控件（" + cls + "），盲写"); BlindPaste(hwnd); }
+                else Log("窗口 " + hwnd.ToString("X") + " UIA 无控件且不像文件对话框（" + why2 + "），跳过");
+                return;
+            }
             Log("窗口 " + hwnd.ToString("X") + " 重试 6 次仍无可用控件，跳过");
             return;
         }
 
-        // Qt：挑最靠下的输入框（文件名框通常在底部），点进去再粘，不依赖"刚打开时焦点在哪"
+        // Qt：必须先确认它像"文件对话框"，否则一律不动（曾经把路径粘进普通输入框）
         if (isQt)
         {
+            string why;
+            if (!LooksLikeQtFileDialog(root, hwnd, out why))
+            {
+                Log("Qt 窗口 " + hwnd.ToString("X") + " 不像文件对话框（" + why + "），跳过");
+                return;
+            }
             AutomationElement target = FindBottomEdit(root) ?? edit;
-            Log("Qt 窗口 " + hwnd.ToString("X") + " 目标框 id=" + (target.Current.AutomationId ?? "") +
+            Log("Qt 文件对话框 " + hwnd.ToString("X") + " 目标框 id=" + (target.Current.AutomationId ?? "") +
                 " name=" + (target.Current.Name ?? ""));
             ApplyToEdit(target, hwnd);
             return;
@@ -234,6 +247,45 @@ static class DialogFollow
             Log("已写入路径: " + lastFolder + "  → 窗口 " + hwnd.ToString("X"));
         }
         catch (Exception e) { Log("写入失败: " + e.Message); }
+    }
+
+    // Qt 专用判定：标题含"打开/保存/插入/选择"这类词，或同时有"取消 + 打开/保存"按钮
+    static bool LooksLikeQtFileDialog(AutomationElement root, IntPtr hwnd, out string why)
+    {
+        why = "";
+        try
+        {
+            var sb = new StringBuilder(512);
+            GetWindowText(hwnd, sb, sb.Capacity);
+            string title = sb.ToString() ?? "";
+            string[] kw = { "打开", "保存", "另存", "插入", "选择", "浏览", "Open", "Save", "Select", "Browse", "Insert" };
+            foreach (string k in kw)
+                if (title.IndexOf(k, StringComparison.OrdinalIgnoreCase) >= 0) { why = "title=" + title; return true; }
+
+            if (root == null) { why = "无 UIA 根"; return false; }
+
+            bool hasCancel = false, hasOk = false;
+            var buttons = root.FindAll(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+            foreach (AutomationElement b in buttons)
+            {
+                string n = b.Current.Name ?? "";
+                if (n.IndexOf("取消", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("Cancel", StringComparison.OrdinalIgnoreCase) >= 0) hasCancel = true;
+                if (n.IndexOf("打开", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("保存", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("插入", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("选择", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("Open", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("Save", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("Select", StringComparison.OrdinalIgnoreCase) >= 0) hasOk = true;
+            }
+            var edits = root.FindAll(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit));
+            why = "title=" + title + " buttons(cancel=" + hasCancel + ",ok=" + hasOk + ") edits=" + edits.Count;
+            return hasCancel && hasOk && edits.Count >= 1;
+        }
+        catch (Exception e) { why = "判定异常: " + e.Message; return false; }
     }
 
     // 安全闸：必须像"文件对话框"才动手，避免把路径粘进别人的文本框
