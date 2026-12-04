@@ -43,12 +43,26 @@ static class DialogFollow
     static string lastAppliedKey = null;
     static WinEventDelegate cb;   // 必须保引用，否则会被 GC
     static string logPath;
-    static System.Windows.Forms.Timer ticker;   // 资源管理器在同一窗口内导航时没有前台事件，用轻量定时器补上
+    static System.Windows.Forms.Timer ticker;
+    static System.Threading.Mutex singleInstance;
+    static DateTime suppressUntil = DateTime.MinValue;
+    static string lastAppliedPath = null;
+    static DateTime lastAppliedAt = DateTime.MinValue;   // 自己动作引发的下一步事件要忽略   // 资源管理器在同一窗口内导航时没有前台事件，用轻量定时器补上
 
     [STAThread]
     static void Main(string[] args)
     {
         logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "dialogfollow.log");
+
+        // 单实例：两个实例会同时对同一个对话框动手，表现就是"连续跳转"
+        bool createdNew;
+        singleInstance = new System.Threading.Mutex(true, @"Global\DialogFollow_SingleInstance", out createdNew);
+        if (!createdNew)
+        {
+            Log("另一个 DialogFollow 已在运行，本次退出（避免重复跳转）");
+            return;
+        }
+
         bool noAutostart = args != null && Array.Exists(args, a => string.Equals(a, "--no-autostart", StringComparison.OrdinalIgnoreCase));
         EnsureAutostart(noAutostart);
         Log("启动；等资源管理器与对话框事件。" + (noAutostart ? "（本次不碰开机自启）" : ""));
@@ -83,6 +97,9 @@ static class DialogFollow
                 return;
             }
 
+            if (DateTime.UtcNow < suppressUntil) return;      // 刚自己动过手，忽略由它引发的窗口切换
+            if (lastAppliedPath != null && lastAppliedPath == lastFolder &&
+                (DateTime.UtcNow - lastAppliedAt).TotalSeconds < 5) return;   // 同一路径 5 秒内不重复写
             if (lastFolder == null) return;
             if ((DateTime.UtcNow - lastFolderAt).TotalMinutes > 30) return;   // 太久以前的不算
 
@@ -182,12 +199,12 @@ static class DialogFollow
         AutomationElement root = null;
         AutomationElement edit = null;
         // 对话框刚出现时控件往往还没就绪，重试几次
-        for (int attempt = 1; attempt <= 6; attempt++)
+        for (int attempt = 1; attempt <= 8; attempt++)
         {
             try { root = AutomationElement.FromHandle(hwnd); } catch { root = null; }
             if (root != null) edit = FindFileNameEdit(root);
             if (edit != null) break;
-            Thread.Sleep(180);
+            Thread.Sleep(200);
         }
 
         bool isQt = cls != null && cls.StartsWith("Qt", StringComparison.OrdinalIgnoreCase);
@@ -201,7 +218,7 @@ static class DialogFollow
                 else Log("窗口 " + hwnd.ToString("X") + " UIA 无控件且不像文件对话框（" + why2 + "），跳过");
                 return;
             }
-            Log("窗口 " + hwnd.ToString("X") + " 重试 6 次仍无可用控件，跳过");
+            Log("窗口 " + hwnd.ToString("X") + " 重试 8 次仍无可用控件，跳过");
             return;
         }
 
@@ -280,6 +297,9 @@ static class DialogFollow
             SendKeys.SendWait("{ENTER}");
 
             lastAppliedKey = key;
+            lastAppliedPath = lastFolder;
+            lastAppliedAt = DateTime.UtcNow;
+            suppressUntil = DateTime.UtcNow.AddMilliseconds(2500);
             Log("已写入路径: " + lastFolder + "  → 窗口 " + hwnd.ToString("X"));
         }
         catch (Exception e) { Log("写入失败: " + e.Message); }
@@ -426,6 +446,9 @@ static class DialogFollow
             Thread.Sleep(120);
             SendKeys.SendWait("{ENTER}");
             lastAppliedKey = key;
+            lastAppliedPath = lastFolder;
+            lastAppliedAt = DateTime.UtcNow;
+            suppressUntil = DateTime.UtcNow.AddMilliseconds(2500);
             Log("盲写路径: " + lastFolder + "  → 窗口 " + hwnd.ToString("X"));
         }
         catch (Exception e) { Log("盲写失败: " + e.Message); }
