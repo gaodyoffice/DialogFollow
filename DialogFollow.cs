@@ -199,7 +199,7 @@ static class DialogFollow
         AutomationElement root = null;
         AutomationElement edit = null;
         // 对话框刚出现时控件往往还没就绪，重试几次
-        for (int attempt = 1; attempt <= 8; attempt++)
+        for (int attempt = 1; attempt <= 20; attempt++)
         {
             try { root = AutomationElement.FromHandle(hwnd); } catch { root = null; }
             if (root != null) edit = FindFileNameEdit(root);
@@ -218,7 +218,8 @@ static class DialogFollow
                 else Log("窗口 " + hwnd.ToString("X") + " UIA 无控件且不像文件对话框（" + why2 + "），跳过");
                 return;
             }
-            Log("窗口 " + hwnd.ToString("X") + " 重试 8 次仍无可用控件，跳过");
+            if (cls == "#32770") { Log("窗口 " + hwnd.ToString("X") + " 标准对话框但无控件，改盲写"); BlindPaste(hwnd); return; }
+            Log("窗口 " + hwnd.ToString("X") + " 重试 20 次仍无可用控件，跳过");
             return;
         }
 
@@ -271,6 +272,7 @@ static class DialogFollow
     // 点进输入框 → 全选 → 粘贴路径 → 回车
     static void ApplyToEdit(AutomationElement edit, IntPtr hwnd)
     {
+        if (DateTime.UtcNow < suppressUntil) return;   // 冷却期内不重复动作
         string key = hwnd.ToString() + "|" + lastFolder;
         if (key == lastAppliedKey) return;
         try
@@ -433,6 +435,7 @@ static class DialogFollow
     // 盲写：不依赖 UIA，直接把路径粘进"当前焦点控件"再回车（Qt 文件对话框的文件名框通常默认聚焦）
     static void BlindPaste(IntPtr hwnd)
     {
+        if (DateTime.UtcNow < suppressUntil) return;   // 冷却期内不重复动作
         string key = hwnd.ToString() + "|blind|" + lastFolder;
         if (key == lastAppliedKey) return;
         try
