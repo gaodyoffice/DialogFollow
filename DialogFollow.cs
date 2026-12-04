@@ -31,6 +31,8 @@ static class DialogFollow
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
 
     const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
     const uint WINEVENT_OUTOFCONTEXT = 0x0000;
@@ -47,7 +49,8 @@ static class DialogFollow
     static System.Threading.Mutex singleInstance;
     static DateTime suppressUntil = DateTime.MinValue;
     static string lastAppliedPath = null;
-    static DateTime lastAppliedAt = DateTime.MinValue;   // 自己动作引发的下一步事件要忽略   // 资源管理器在同一窗口内导航时没有前台事件，用轻量定时器补上
+    static DateTime lastAppliedAt = DateTime.MinValue;
+    static readonly System.Collections.Generic.HashSet<IntPtr> retriedOnce = new System.Collections.Generic.HashSet<IntPtr>();   // 自己动作引发的下一步事件要忽略   // 资源管理器在同一窗口内导航时没有前台事件，用轻量定时器补上
 
     [STAThread]
     static void Main(string[] args)
@@ -162,6 +165,68 @@ static class DialogFollow
         catch { }
     }
 
+    // 首次拿不到控件多半是对话框还没画完：1.5 秒后补一次（每个 hwnd 只补一次）
+    static void ScheduleRetry(IntPtr hwnd, string cls)
+    {
+        lock (retriedOnce) { if (!retriedOnce.Add(hwnd)) return; }
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            try
+            {
+                Thread.Sleep(1500);
+                if (DateTime.UtcNow < suppressUntil) return;
+                if (!IsWindow(hwnd) || !IsWindowVisible(hwnd)) return;
+                if (GetForegroundWindow() != hwnd) return;
+                if (lastAppliedPath != null && lastAppliedPath == lastFolder &&
+                    (DateTime.UtcNow - lastAppliedAt).TotalSeconds < 5) return;
+                Log("补跳重试: " + hwnd.ToString("X"));
+                TryJump(hwnd, cls);
+            }
+            catch { }
+        });
+    }
+
+    static string TitleOf(IntPtr h)
+    {
+        var sb = new StringBuilder(512);
+        GetWindowText(h, sb, sb.Capacity);
+        return sb.ToString();
+    }
+
+    // 标题含"打开/保存/另存/插入/选择/浏览"这类词
+    static bool TitleLooksLikeFileDialog(IntPtr hwnd)
+    {
+        string t = TitleOf(hwnd);
+        if (string.IsNullOrEmpty(t)) return false;
+        string[] kw = { "打开", "保存", "另存", "插入", "选择", "浏览", "Open", "Save", "Select", "Browse", "Insert" };
+        foreach (string k in kw)
+            if (t.IndexOf(k, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        return false;
+    }
+
+    // 同时存在"取消"与"保存/打开/选择"按钮
+    static bool HasActionButton(AutomationElement root)
+    {
+        if (root == null) return false;
+        try
+        {
+            bool hasCancel = false, hasOk = false;
+            var buttons = root.FindAll(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+            foreach (AutomationElement b in buttons)
+            {
+                string n = b.Current.Name ?? "";
+                if (n.Contains("取消") || n.IndexOf("Cancel", StringComparison.OrdinalIgnoreCase) >= 0) hasCancel = true;
+                if (n.Contains("保存") || n.Contains("打开") || n.Contains("选择") || n.Contains("插入") ||
+                    n.IndexOf("Save", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("Open", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("Select", StringComparison.OrdinalIgnoreCase) >= 0) hasOk = true;
+            }
+            return hasCancel && hasOk;
+        }
+        catch { return false; }
+    }
+
     static string ClassOf(IntPtr h)
     {
         var sb = new StringBuilder(256);
@@ -196,6 +261,17 @@ static class DialogFollow
 
     static void TryJump(IntPtr hwnd, string cls)
     {
+        Log("候选窗口 " + hwnd.ToString("X") + " class=" + (cls ?? "(null)") + " title=" + TitleOf(hwnd));
+
+        // 快速排除：这些类从来不是文件对话框，别在它们身上白耗 20x200ms
+        if (cls == "Notepad" || cls == "Notepad++" || cls == "CabinetWClass" || cls == "ExploreWClass" ||
+            cls == "OpusApp" || cls == "ApplicationFrameWindow" || cls == "Chrome_WidgetWin_1" ||
+            cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "TaskListThumbnailWnd")
+        {
+            Log("  → 快速跳过（不是对话框）");
+            return;
+        }
+
         AutomationElement root = null;
         AutomationElement edit = null;
         // 对话框刚出现时控件往往还没就绪，重试几次
@@ -219,7 +295,14 @@ static class DialogFollow
                 return;
             }
             if (cls == "#32770") { Log("窗口 " + hwnd.ToString("X") + " 标准对话框但无控件，改盲写"); BlindPaste(hwnd); return; }
+            if (TitleLooksLikeFileDialog(hwnd) && HasActionButton(root))
+            {
+                Log("窗口 " + hwnd.ToString("X") + " 未知类但标题+按钮像文件对话框，改盲写");
+                BlindPaste(hwnd);
+                return;
+            }
             Log("窗口 " + hwnd.ToString("X") + " 重试 20 次仍无可用控件，跳过");
+            ScheduleRetry(hwnd, cls);
             return;
         }
 
